@@ -1,0 +1,71 @@
+--- a/package/network/utils/uqmi/files/lib/netifd/proto/qmi.sh
++++ b/package/network/utils/uqmi/files/lib/netifd/proto/qmi.sh
+@@ -20,6 +20,7 @@ proto_qmi_init_config() {
+ 	proto_config_add_boolean daemon
+ 	proto_config_add_boolean abort_search
+ 	proto_config_add_int plmn
++	proto_config_add_string modes
+ 	proto_config_add_defaults
+ }
+ 
+@@ -34,10 +35,11 @@ proto_qmi_setup() {
+ 	local def_apn def_auth def_username def_password def_pdptype daemon
+ 	local set_plmn full_mnc signal_info radio_type abort_search
+ 	local pin1_status pin_verified registration
++	local modes
+ 
+ 	json_get_vars device apn auth username password pincode delay
+ 	json_get_vars pdptype ipv6profile daemon abort_search plmn ip4table
+-	json_get_vars ip6table mtu $PROTO_DEFAULT_OPTIONS
++	json_get_vars ip6table mtu modes $PROTO_DEFAULT_OPTIONS
+ 
+ 	[ "$delay" = "" ] && delay="10"
+ 
+@@ -217,6 +219,14 @@ proto_qmi_setup() {
+ 		sleep 1
+ 	fi
+ 
++# Apply preferred network mode (e.g. modes='lte' to prevent 3G/2G fallback)
++	if [ -n "$modes" ]
++	then
++		echo "Setting network mode to $modes"
++		uqmi -s -d "$device" -t 4000 --set-network-modes "$modes" >/dev/null 2>&1 || true
++		sleep 1
++	fi
++
+ # Check PLMN settings
+ 	json_load "$(uqmi -s -d "$device" --get-plmn)"
+ 	json_get_var plmn_mode mode
+--- a/package/network/utils/uqmi/files/usr/bin/uqmi_d.sh
++++ b/package/network/utils/uqmi/files/usr/bin/uqmi_d.sh
+@@ -10,6 +10,7 @@
+ 
+ . /lib/functions.sh
+ . /lib/netifd/netifd-proto.sh
++[ -r /lib/functions/qmi-lock.sh ] && . /lib/functions/qmi-lock.sh
+ 
+ # SMS folders
+ receiveFolder=/var/sms/received
+@@ -34,8 +35,13 @@ fi
+ 
+ logger -t uqmi_d Daemon started
+ 
++trap 'command -v qmi_lock_release >/dev/null 2>&1 && qmi_lock_release' EXIT INT TERM
++
+ while true
+ do
++	if command -v qmi_lock_acquire >/dev/null 2>&1; then
++		qmi_lock_acquire 20 || { sleep 5; continue; }
++	fi
+ # Check wwan connectivity
+ 	if [ -n "$pdh_4" ]
+ 	then
+@@ -220,5 +226,8 @@ do
+ 	/usr/bin/uqmi_led.sh "$rssi" 2> /dev/null
+ 
+ 
++	if command -v qmi_lock_release >/dev/null 2>&1; then
++		qmi_lock_release
++	fi
+ 	sleep 30
+ done

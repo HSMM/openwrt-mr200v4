@@ -1,0 +1,28 @@
+#!/bin/sh
+# Universal UDP conntrack flush on LTE wwan reconnect or IP change.
+# Eliminates stale SNAT UDP entries (e.g. SIP trunks/IP phones) after carrier IP rotation.
+
+[ "$INTERFACE" = "wwan" ] || exit 0
+command -v conntrack >/dev/null 2>&1 || exit 0
+
+LAST_IP_FILE="/tmp/wwan_last_ip"
+DEV="${DEVICE:-wwan0}"
+
+case "$ACTION" in
+	ifdown)
+		conntrack -D -p udp >/dev/null 2>&1 || true
+		rm -f "$LAST_IP_FILE"
+		logger -t voip-conntrack "Flushed UDP conntrack table on wwan ifdown"
+		;;
+	ifup|ifupdate)
+		CUR_IP=$(ip -4 -o addr show dev "$DEV" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+		OLD_IP=$(cat "$LAST_IP_FILE" 2>/dev/null || true)
+		if [ "$ACTION" = "ifup" ] || [ -n "$CUR_IP" -a "$CUR_IP" != "$OLD_IP" ]; then
+			conntrack -D -p udp >/dev/null 2>&1 || true
+			[ -n "$CUR_IP" ] && echo "$CUR_IP" > "$LAST_IP_FILE"
+			logger -t voip-conntrack "Flushed UDP conntrack table on wwan $ACTION (ip=${CUR_IP:-none})"
+		fi
+		;;
+esac
+
+exit 0

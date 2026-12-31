@@ -1,0 +1,320 @@
+name: Build OpenWrt 25.12.7 for TP-Link Archer MR200 v4
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'configs/**'
+      - 'files/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag'
+        required: false
+        default: 'v25.12.7-r1'
+
+permissions:
+  contents: write
+
+env:
+  OPENWRT_REPO: https://github.com/openwrt/openwrt.git
+  OPENWRT_TAG: v25.12.7
+  MRHAAV_REPO: https://github.com/mrhaav/openwrt-packages.git
+  RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v25.12.7-r1' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Maximize free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenWrt 25.12 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev libelf-dev python3-setuptools \
+            rsync unzip zlib1g-dev file wget ccache swig zstd squashfs-tools
+
+      - name: Clone OpenWrt v25.12.7 and mrhaav/openwrt-packages
+        run: |
+          git clone --depth 1 --branch "$OPENWRT_TAG" "$OPENWRT_REPO" openwrt
+          git clone --depth 1 "$MRHAAV_REPO" mrhaav-packages
+          echo "OpenWrt HEAD: $(git -C openwrt rev-parse --short=12 HEAD) ($OPENWRT_TAG)"
+          echo "mrhaav HEAD:  $(git -C mrhaav-packages rev-parse --short=12 HEAD)"
+
+      - name: Update and install OpenWrt feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply MR200 v4 target port, kernel patches, mrhaav uqmi, and universal overlay
+        run: |
+          bash scripts/apply-patches.sh "$PWD/openwrt" "$PWD/mrhaav-packages"
+          bash scripts/prepare-files.sh "$PWD/openwrt"
+
+      # =====================================================================
+      # EDITION 1: standard (LuCI + dual-band Wi-Fi + IPv6/PPPoE + LTE/VoIP)
+      # =====================================================================
+      - name: "[standard] Configure & assert invariants"
+        working-directory: openwrt
+        run: |
+          cp ../configs/standard.config .config
+          make defconfig
+          grep -q '^CONFIG_TARGET_ramips_mt76x8_DEVICE_tplink_archer-mr200-v4=y' .config
+          grep -q '^CONFIG_PACKAGE_luci=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt7603=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-mt76x0e=y' .config
+          grep -q '^CONFIG_PACKAGE_wpad-basic-mbedtls=y' .config
+          grep -q '^CONFIG_PACKAGE_uqmi=y' .config
+          grep -q '^CONFIG_PACKAGE_wwan=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb2=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb-serial-option=y' .config
+          grep -q '^CONFIG_PACKAGE_usbutils=y' .config
+          grep -q '^CONFIG_PACKAGE_adb=y' .config
+          grep -q '^CONFIG_PACKAGE_sms-tool=y' .config
+          grep -q '^CONFIG_PACKAGE_conntrack=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-sched-cake=y' .config
+          grep -q '^CONFIG_PACKAGE_tc-tiny=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-zram=y' .config
+          grep -q '^CONFIG_PACKAGE_zram-swap=y' .config
+          grep -q '^CONFIG_BUSYBOX_CONFIG_TIMEOUT=y' .config
+          grep -q '^CONFIG_BUSYBOX_CONFIG_PGREP=y' .config
+          ! grep -q '^CONFIG_PACKAGE_libopenssl=y' .config
+          ! grep -q '^CONFIG_PACKAGE_kmod-nf-nathelper-extra=y' .config
+          grep -q '^CONFIG_MT7621_WDT=y' target/linux/ramips/mt76x8/config-6.12
+          ! grep -q '^CONFIG_NF_CONNTRACK_SIP=y' target/linux/ramips/mt76x8/config-6.12
+          ! grep -q '^CONFIG_NF_NAT_SIP=y' target/linux/ramips/mt76x8/config-6.12
+          echo "[standard] All .config and kernel assertions PASSED."
+
+      - name: "[standard] Download sources & compile OpenWrt 25.12.7"
+        working-directory: openwrt
+        env:
+          FORCE_UNSAFE_CONFIGURE: "1"
+        run: |
+          make download -j8
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: "[standard] Verify sizes, U-Boot TFTP layout, and collect outputs"
+        run: |
+          BIN_DIR="openwrt/bin/targets/ramips/mt76x8"
+          SYSUP="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4-squashfs-sysupgrade.bin"
+          TFTP="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4-squashfs-tftp-recovery.bin"
+          MANIFEST="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4.manifest"
+
+          test -f "$SYSUP" && test -f "$TFTP"
+          SYSUP_BYTES=$(stat -c%s "$SYSUP")
+          TFTP_BYTES=$(stat -c%s "$TFTP")
+          echo "[standard] sysupgrade.bin:    $SYSUP_BYTES bytes"
+          echo "[standard] tftp-recovery.bin: $TFTP_BYTES bytes"
+
+          # Keep safely under U-Boot 0x7a0000 (7,995,392 B) window (< 7.5 MiB)
+          if [ "$SYSUP_BYTES" -ge 7500000 ]; then
+            echo "ERROR: [standard] sysupgrade.bin ($SYSUP_BYTES) >= 7,500,000 bytes!"
+            exit 1
+          fi
+          if [ "$TFTP_BYTES" -gt 8192000 ]; then
+            echo "ERROR: [standard] tftp-recovery.bin ($TFTP_BYTES) > 8,192,000 bytes!"
+            exit 1
+          fi
+
+          python3 - "$TFTP" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert len(data) <= 8192000
+          assert data[:0x20000] == b"\x00" * 0x20000
+          hdr = data[0x20000:0x20200]
+          assert hdr[0:4] == b"\x03\x00\x00\x00"
+          assert hdr[0x40:0x44] == b"\x00\x1d\x58\x9b"
+          assert hdr[0x47] == 0x93 and hdr[0x4b] == 0x13
+          assert data[0x20200:0x20204] == b"\x6d\x00\x00\x80"
+          print("[standard] U-Boot 128 KiB TFTP header verification PASSED.")
+          PY
+
+          mkdir -p dist
+          cp "$TFTP" dist/openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin
+          cp "$SYSUP" dist/openwrt-25.12.7-mr200v4-standard-sysupgrade.bin
+          cp "$MANIFEST" dist/standard.manifest
+          cp openwrt/.config dist/standard.config
+
+      # =====================================================================
+      # EDITION 2: cli (Headless CLI-only — reuses compiled toolchain/kernel)
+      # =====================================================================
+      - name: "[cli] Configure & assert invariants"
+        working-directory: openwrt
+        run: |
+          cp ../configs/cli.config .config
+          make defconfig
+          grep -q '^CONFIG_TARGET_ramips_mt76x8_DEVICE_tplink_archer-mr200-v4=y' .config
+          grep -q '^CONFIG_PACKAGE_uqmi=y' .config
+          grep -q '^CONFIG_PACKAGE_wwan=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb2=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-usb-serial-option=y' .config
+          grep -q '^CONFIG_PACKAGE_usbutils=y' .config
+          grep -q '^CONFIG_PACKAGE_adb=y' .config
+          grep -q '^CONFIG_PACKAGE_sms-tool=y' .config
+          grep -q '^CONFIG_PACKAGE_conntrack=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-nf-conntrack-netlink=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-sched-cake=y' .config
+          grep -q '^CONFIG_PACKAGE_tc-tiny=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-zram=y' .config
+          grep -q '^CONFIG_PACKAGE_zram-swap=y' .config
+          grep -q '^CONFIG_BUSYBOX_CONFIG_TIMEOUT=y' .config
+          grep -q '^CONFIG_BUSYBOX_CONFIG_PGREP=y' .config
+          ! grep -q '^CONFIG_PACKAGE_luci=y' .config
+          ! grep -q '^CONFIG_PACKAGE_uhttpd=y' .config
+          ! grep -q '^CONFIG_PACKAGE_libopenssl=y' .config
+          ! grep -q '^CONFIG_PACKAGE_wpad-basic-mbedtls=y' .config
+          ! grep -q '^CONFIG_PACKAGE_kmod-mt7603=y' .config
+          ! grep -q '^CONFIG_PACKAGE_kmod-mt76x0e=y' .config
+          ! grep -q '^CONFIG_PACKAGE_kmod-mac80211=y' .config
+          ! grep -q '^CONFIG_PACKAGE_ppp=y' .config
+          ! grep -q '^CONFIG_PACKAGE_odhcp6c=y' .config
+          ! grep -q '^CONFIG_PACKAGE_odhcpd-ipv6only=y' .config
+          ! grep -q '^CONFIG_PACKAGE_kmod-nf-nathelper-extra=y' .config
+          echo "[cli] All .config assertions PASSED."
+
+      - name: "[cli] Build headless CLI-only image"
+        working-directory: openwrt
+        env:
+          FORCE_UNSAFE_CONFIGURE: "1"
+        run: |
+          rm -rf bin/targets/ramips/mt76x8/*
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: "[cli] Verify sizes, U-Boot TFTP layout, and generate combined sha256sums"
+        run: |
+          BIN_DIR="openwrt/bin/targets/ramips/mt76x8"
+          SYSUP="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4-squashfs-sysupgrade.bin"
+          TFTP="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4-squashfs-tftp-recovery.bin"
+          MANIFEST="$BIN_DIR/openwrt-ramips-mt76x8-tplink_archer-mr200-v4.manifest"
+
+          test -f "$SYSUP" && test -f "$TFTP"
+          SYSUP_BYTES=$(stat -c%s "$SYSUP")
+          TFTP_BYTES=$(stat -c%s "$TFTP")
+          echo "[cli] sysupgrade.bin:    $SYSUP_BYTES bytes"
+          echo "[cli] tftp-recovery.bin: $TFTP_BYTES bytes"
+
+          if [ "$SYSUP_BYTES" -ge 6500000 ]; then
+            echo "ERROR: [cli] sysupgrade.bin ($SYSUP_BYTES) >= 6,500,000 bytes!"
+            exit 1
+          fi
+          if [ "$TFTP_BYTES" -gt 8192000 ]; then
+            echo "ERROR: [cli] tftp-recovery.bin ($TFTP_BYTES) > 8,192,000 bytes!"
+            exit 1
+          fi
+
+          python3 - "$TFTP" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert len(data) <= 8192000
+          assert data[:0x20000] == b"\x00" * 0x20000
+          hdr = data[0x20000:0x20200]
+          assert hdr[0:4] == b"\x03\x00\x00\x00"
+          assert hdr[0x40:0x44] == b"\x00\x1d\x58\x9b"
+          assert hdr[0x47] == 0x93 and hdr[0x4b] == 0x13
+          assert data[0x20200:0x20204] == b"\x6d\x00\x00\x80"
+          print("[cli] U-Boot 128 KiB TFTP header verification PASSED.")
+          PY
+
+          cp "$TFTP" dist/openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin
+          cp "$SYSUP" dist/openwrt-25.12.7-mr200v4-cli-sysupgrade.bin
+          cp "$MANIFEST" dist/cli.manifest
+          cp openwrt/.config dist/cli.config
+
+          (
+            cd dist
+            sha256sum \
+              openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin \
+              openwrt-25.12.7-mr200v4-standard-sysupgrade.bin \
+              openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin \
+              openwrt-25.12.7-mr200v4-cli-sysupgrade.bin > sha256sums
+            cat sha256sums
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-25.12.7-mr200v4-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STD_SYSUP=$(stat -c%s dist/openwrt-25.12.7-mr200v4-standard-sysupgrade.bin)
+          STD_TFTP=$(stat -c%s dist/openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin)
+          CLI_SYSUP=$(stat -c%s dist/openwrt-25.12.7-mr200v4-cli-sysupgrade.bin)
+          CLI_TFTP=$(stat -c%s dist/openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin)
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## OpenWrt 25.12.7 (Linux 6.12) for TP-Link Archer MR200 v4
+
+          Universal, provider-agnostic **OpenWrt 25.12.7** firmware images for **TP-Link Archer MR200 v4** (\`ramips/mt76x8\`, 8 MiB SPI NOR flash, 64 MiB RAM, Qualcomm MDM9607 internal 4G LTE modem \`05c6:9025\`).
+
+          ### Editions
+          - **\`standard\`** (Full Router Edition): LuCI web UI + dual-band Wi-Fi (\`2.4 GHz\` + \`5 GHz\`) + IPv6/PPPoE + all LTE & VoIP enhancements.
+          - **\`cli\`** (Headless CLI-Only Edition): No LuCI, no Wi-Fi, no PPPoE/IPv6 — maximum free RAM and JFFS2 flash headroom, with all LTE & VoIP enhancements.
+
+          ### Included in Both Editions (Standard OpenWrt Defaults: \`192.168.1.1/24\`, DHCP ON, Empty Root Password)
+          - **Working Internal 4G LTE Modem (\`05c6:9025\`)**: \`mrhaav\` \`uqmi 2022.11.29-r12\` + shared \`/var/lock/qmi.lock\` + \`05c6:9025\` \`option.c\` \`/dev/ttyUSB0\` AT serial patch + \`sms-tool\` + fixed signal LEDs (\`white:signal1..3\`).
+          - **3-Tier LTE & "No SIM" Self-Healing Watchdog (\`/usr/bin/lte-watchdog.sh\`)**: activates automatically once \`network.wwan.apn\` is configured — \`ifup wwan\` -> SIM UIM slot 1 power-cycle + QMI op-mode reset -> true MDM9607 cold reboot via lightweight \`libmbedtls\` \`adb reboot\` + \`usbreset 05c6:9025\` + EHCI rebind fallback.
+          - **Universal VoIP-over-LTE & Low-Latency Enhancements**:
+            - Zero broken SIP ALG + tuned UDP conntrack timeouts (\`90s\`/\`180s\`) + auto UDP conntrack flush on \`wwan\` IP rotation (\`/etc/hotplug.d/iface/30-voip-conntrack-flush\`).
+            - CAKE \`diffserv4 nat ack-filter\` qdisc on \`wwan0\` + \`/etc/nftables.d/20-voip-dscp.nft\` (marks SIP 5060/5061 as \`CS3\` and preserves LAN \`DSCP EF\` RTP markings).
+            - Optional RRC keepalive (\`uci set network.wwan.rrc_keepalive='1'\`) and \`/usr/bin/lte-status\` JSON diagnostics CLI.
+            - \`16 MiB lzo-rle zram-swap\` + MT7621 hardware watchdog (\`/dev/watchdog\`) + \`kernel.panic=3\`.
+
+          ### Binary Sizes & SHA-256
+          | File | Size (bytes) |
+          |---|---|
+          | \`openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin\` | \`${STD_TFTP}\` |
+          | \`openwrt-25.12.7-mr200v4-standard-sysupgrade.bin\` | \`${STD_SYSUP}\` |
+          | \`openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin\` | \`${CLI_TFTP}\` |
+          | \`openwrt-25.12.7-mr200v4-cli-sysupgrade.bin\` | \`${CLI_SYSUP}\` |
+
+          \`\`\`
+          $(cat dist/sha256sums)
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" --target "$GITHUB_SHA"
+            gh release upload "$RELEASE_TAG" \
+              dist/openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin \
+              dist/openwrt-25.12.7-mr200v4-standard-sysupgrade.bin \
+              dist/openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin \
+              dist/openwrt-25.12.7-mr200v4-cli-sysupgrade.bin \
+              dist/sha256sums \
+              dist/standard.manifest \
+              dist/cli.manifest \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin \
+              dist/openwrt-25.12.7-mr200v4-standard-sysupgrade.bin \
+              dist/openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin \
+              dist/openwrt-25.12.7-mr200v4-cli-sysupgrade.bin \
+              dist/sha256sums \
+              dist/standard.manifest \
+              dist/cli.manifest \
+              --title "OpenWrt 25.12.7 for TP-Link Archer MR200 v4 ($RELEASE_TAG)" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA"
+          fi

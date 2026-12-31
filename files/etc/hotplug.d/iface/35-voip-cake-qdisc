@@ -1,0 +1,20 @@
+#!/bin/sh
+# Apply CAKE diffserv4 anti-bufferbloat qdisc on wwan0 when LTE interface comes up.
+# Paired with /etc/nftables.d/20-voip-dscp.nft for VoIP SIP/RTP prioritization.
+
+[ "$INTERFACE" = "wwan" ] || exit 0
+
+case "$ACTION" in
+	ifup|ifupdate)
+		DEV="${DEVICE:-wwan0}"
+		if [ -d "/sys/class/net/$DEV" ] && command -v tc >/dev/null 2>&1; then
+			if tc qdisc replace dev "$DEV" root cake diffserv4 nat ack-filter 2>/dev/null; then
+				logger -t voip-cake "Applied CAKE diffserv4 nat ack-filter on $DEV ($ACTION)"
+			else
+				logger -t voip-cake "WARNING: Failed to apply CAKE qdisc on $DEV"
+			fi
+		fi
+		;;
+esac
+
+exit 0

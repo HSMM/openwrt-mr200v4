@@ -1,0 +1,117 @@
+#!/bin/sh
+# Carrier-agnostic JSON telemetry for TP-Link Archer MR200 v4 (MDM9607 QMI + system health)
+# Serialized against uqmi_d.sh and lte-watchdog.sh via /var/lock/qmi.lock.
+
+. /usr/share/libubox/jshn.sh
+[ -r /lib/functions/qmi-lock.sh ] && . /lib/functions/qmi-lock.sh
+
+DEVICE=$(uci -q get network.wwan.device 2>/dev/null || echo "/dev/cdc-wdm0")
+IFACE="wwan0"
+FAIL_FILE="/tmp/lte_fail_count"
+COOLDOWN_FILE="/tmp/lte_tier3_ts"
+
+trap 'command -v qmi_lock_release >/dev/null 2>&1 && qmi_lock_release' EXIT INT TERM
+
+sig_raw=""
+srv_raw=""
+sys_raw=""
+sim_raw=""
+qmi_ok=0
+
+if [ -c "$DEVICE" ]; then
+	if qmi_lock_acquire 15; then
+		qmi_ok=1
+		sig_raw=$(uqmi -s -d "$DEVICE" -t 3000 --get-signal-info 2>/dev/null || true)
+		srv_raw=$(uqmi -s -d "$DEVICE" -t 3000 --get-serving-system 2>/dev/null || true)
+		sys_raw=$(uqmi -s -d "$DEVICE" -t 3000 --get-system-info 2>/dev/null || true)
+		sim_raw=$(uqmi -s -d "$DEVICE" -t 3000 --uim-get-sim-state 2>/dev/null || true)
+		qmi_lock_release
+	fi
+fi
+
+radio_type=""
+rssi=""
+rsrq=""
+rsrp=""
+snr=""
+if [ -n "$sig_raw" ]; then
+	radio_type=$(echo "$sig_raw" | jsonfilter -e '@.type' 2>/dev/null || true)
+	rssi=$(echo "$sig_raw" | jsonfilter -e '@.rssi' 2>/dev/null || true)
+	rsrq=$(echo "$sig_raw" | jsonfilter -e '@.rsrq' 2>/dev/null || true)
+	rsrp=$(echo "$sig_raw" | jsonfilter -e '@.rsrp' 2>/dev/null || true)
+	snr=$(echo "$sig_raw" | jsonfilter -e '@.snr' 2>/dev/null || true)
+fi
+
+registration=""
+plmn_mcc=""
+plmn_mnc=""
+plmn_desc=""
+roaming=""
+if [ -n "$srv_raw" ]; then
+	registration=$(echo "$srv_raw" | jsonfilter -e '@.registration' 2>/dev/null || true)
+	plmn_mcc=$(echo "$srv_raw" | jsonfilter -e '@.plmn_mcc' 2>/dev/null || true)
+	plmn_mnc=$(echo "$srv_raw" | jsonfilter -e '@.plmn_mnc' 2>/dev/null || true)
+	plmn_desc=$(echo "$srv_raw" | jsonfilter -e '@.plmn_description' 2>/dev/null || true)
+	roaming=$(echo "$srv_raw" | jsonfilter -e '@.roaming' 2>/dev/null || true)
+fi
+
+plmn=""
+if [ -n "$plmn_mcc" ] && [ -n "$plmn_mnc" ]; then
+	plmn=$(printf "%s%02d" "$plmn_mcc" "$plmn_mnc" 2>/dev/null || echo "${plmn_mcc}${plmn_mnc}")
+fi
+
+cell_id=""
+tracking_area=""
+lte_status=""
+if [ -n "$sys_raw" ]; then
+	cell_id=$(echo "$sys_raw" | jsonfilter -e '@.lte.cell_id' 2>/dev/null || true)
+	tracking_area=$(echo "$sys_raw" | jsonfilter -e '@.lte.tracking_area_code' 2>/dev/null || true)
+	lte_status=$(echo "$sys_raw" | jsonfilter -e '@.lte.status' 2>/dev/null || true)
+fi
+
+sim_slot=""
+sim_card_state=""
+sim_pin1=""
+if [ -n "$sim_raw" ]; then
+	sim_slot=$(echo "$sim_raw" | jsonfilter -e '@.card_slot' 2>/dev/null || true)
+	sim_card_state=$(echo "$sim_raw" | jsonfilter -e '@.card_application_state' 2>/dev/null || true)
+	sim_pin1=$(echo "$sim_raw" | jsonfilter -e '@.pin1_status' 2>/dev/null || true)
+fi
+
+wwan_ip=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+uptime_s=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
+memfree_kb=$(awk '/^MemFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+memavail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+fail_count=0
+[ -f "$FAIL_FILE" ] && fail_count=$(cat "$FAIL_FILE" 2>/dev/null || echo 0)
+case "$fail_count" in ''|*[!0-9]*) fail_count=0 ;; esac
+last_tier3=0
+[ -f "$COOLDOWN_FILE" ] && last_tier3=$(cat "$COOLDOWN_FILE" 2>/dev/null || echo 0)
+case "$last_tier3" in ''|*[!0-9]*) last_tier3=0 ;; esac
+
+json_init
+json_add_boolean "qmi_lock_acquired" "$qmi_ok"
+json_add_string "wwan_ip" "${wwan_ip:-}"
+json_add_string "radio_type" "${radio_type:-}"
+json_add_string "lte_status" "${lte_status:-}"
+json_add_string "registration" "${registration:-}"
+json_add_string "plmn" "${plmn:-}"
+json_add_string "operator" "${plmn_desc:-}"
+json_add_string "roaming" "${roaming:-}"
+json_add_string "cell_id" "${cell_id:-}"
+json_add_string "tracking_area" "${tracking_area:-}"
+json_add_string "rssi" "${rssi:-}"
+json_add_string "rsrp" "${rsrp:-}"
+json_add_string "rsrq" "${rsrq:-}"
+json_add_string "sinr" "${snr:-}"
+json_add_string "sim_slot" "${sim_slot:-}"
+json_add_string "sim_state" "${sim_card_state:-}"
+json_add_string "sim_pin1" "${sim_pin1:-}"
+json_add_int "uptime_s" "$uptime_s"
+json_add_int "memfree_kb" "$memfree_kb"
+json_add_int "memavail_kb" "$memavail_kb"
+json_add_int "watchdog_fail_count" "$fail_count"
+json_add_int "watchdog_last_tier3_uptime_s" "$last_tier3"
+json_dump
+echo ""
+exit 0

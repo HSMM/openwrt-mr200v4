@@ -1,139 +1,92 @@
-# MR200v4 support for OpenWrt notes
-### See the [mr200v4](https://github.com/Lochnair/openwrt/tree/mr200v4) branch on my OpenWrt repo for the code
+# OpenWrt 25.12.7 for TP-Link Archer MR200 v4
 
-## HW
-* Soc: MT7628
-* CPU freq: 580 MHZ
-* RAM: 64 MB
-* Flash: 8 MB W25Q64BV
-* Modem: (?) (based on MDM9207 Soc)
+Automated GitHub Actions builds of **OpenWrt 25.12.7 (Linux 6.12 LTS)** for **TP-Link Archer MR200 v4** (`ramips/mt76x8`, 8 MiB SPI NOR flash, 64 MiB RAM, internal Qualcomm MDM9607 4G LTE modem `05c6:9025`).
 
-## Status
-* Installation: ✓
-* Buttons: ✓
-* LEDs: ✓
-* Ethernet: ✓
-* WLAN 2.4GHz: ✓
-* WLAN 5GHz: ✓
-* LTE Modem: ✕
+## Two Universal Editions
 
-## Installation
-Easiest way of installation on OpenWrt is by using the TFTP recovery in U-Boot.
-* Set your computers IP address to 192.168.0.225
-* Copy the openwrt-ramips-mt76x8-ArcherMR200v4-squashfs-tftp-recovery.bin to your TFTP server root folder with the name `tp_recovery.bin`.
-* Hold the reset button while you power up the device (keep it pressed for approx 10 sec).
-* The device will write the image to flash and boot it.
+Both images ship with standard OpenWrt defaults (`192.168.1.1/24`, DHCP server ON, `LAN1–3` + `LAN4/WAN`, empty root password on first boot) and include the complete set of universal MR200 v4 LTE self-healing and VoIP-over-LTE enhancements:
 
-## Revert to stock
-Reverting to stock is relatively simple on this device. We must however cut out only the part we need from the stock FW image for U-Boot it to work. Luckily, unlike the MR200v1, the v4 does *not* flash the U-Boot partition with TFTP recovery. Therefore we only need to to this:
-```
-dd if='LTE_GATEWAYv3_1.6.0_0.9.1_up_boot(181022)_12.04.23.bin' of=tp_recovery.bin bs=512 skip=1 count=15616
-```
-Now follow the usual steps for TFTP recovery as described in [Installation](https://github.com/Lochnair/openwrt-mr200v4#installation).
+| Edition | Image Files | Included Stack |
+|---|---|---|
+| **`standard`** | `openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin`<br>`openwrt-25.12.7-mr200v4-standard-sysupgrade.bin` | Full router: **LuCI web UI** + dual-band Wi-Fi (`2.4 GHz` + `5 GHz`) + IPv6/PPPoE + LTE & VoIP suite |
+| **`cli`** | `openwrt-25.12.7-mr200v4-cli-tftp-recovery.bin`<br>`openwrt-25.12.7-mr200v4-cli-sysupgrade.bin` | Lean headless **CLI-only** (no LuCI, no Wi-Fi, no PPPoE/IPv6): maximum free RAM & JFFS2 flash headroom + LTE & VoIP suite |
 
-## TFTP recovery
-U-Boot runs the following commands when the reset button is held for 10-ish seconds upon boot:
-```
-set serverip 192.168.0.225
-tftp 0x80060000 tp_recovery.bin
-erase tplink 0x20000 0x7a0000
-cp.b 0x80080000 0x20000 0x7a0000
-reset
-```
+## Built-In Hardware, LTE & VoIP Enhancements
 
+- **Working Internal 4G LTE Modem (`05c6:9025`)**: integrates [`mrhaav/openwrt-packages`](https://github.com/mrhaav/openwrt-packages) `uqmi 2022.11.29-r12` (handles MDM9607 persistent 3GPP APN profile updates, `raw-ip`, static IP assignment, and 30s reconnect daemon) with shared `/var/lock/qmi.lock` serialization.
+- **AT Serial & SMS**: Linux 6.12 `option.c` patch exposes interface `0` (`/dev/ttyUSB0`) while reserving interfaces `1..3` (ADB/diag), `4` (QMI WWAN), and `5` (mass storage), paired with `sms-tool`.
+- **3-Tier LTE & "No SIM" Self-Healing Watchdog (`/usr/bin/lte-watchdog.sh`)**:
+  - Runs via cron every 2 minutes and activates automatically once `network.wwan.apn` is configured (exits quietly on an unconfigured router).
+  - Probes `network.wwan.watchdog_targets` (defaults to `wwan0` gateway + `1.1.1.1 8.8.8.8`) and escalates cleanly:
+    1. **Tier 1**: `ifup wwan`
+    2. **Tier 2** (fail 2 or immediate on missing/errored SIM): UIM slot 1 power-cycle (`--uim-power-off`/`--uim-power-on`) + QMI operating-mode reset
+    3. **Tier 3** (fail >= 3, 6-min cooldown): true cold reboot of the independent MDM9607 SoC via lightweight `libmbedtls`-linked `adb reboot` + `usbreset 05c6:9025` + `101c0000.ehci` unbind/rebind fallback (MR200 v4 has no MT7628 GPIO wired to modem VBUS).
+- **Universal VoIP-over-LTE & Anti-Bufferbloat**:
+  - **Zero SIP ALG** (`nf_conntrack_sip` / `kmod-nf-nathelper-extra` excluded), `flow_offloading='0'`, and tuned UDP conntrack timeouts (`90s`/`180s`).
+  - **Auto UDP Conntrack Flush** (`/etc/hotplug.d/iface/30-voip-conntrack-flush`): flushes stale UDP NAT entries automatically whenever `wwan0` reconnects or rotates carrier IP, eliminating post-reconnect SIP trunk blackholes for any PBX or IP phone on LAN.
+  - **CAKE `diffserv4` + DSCP Marking**: applies `cake diffserv4 nat ack-filter` on `wwan0` (`35-voip-cake-qdisc`) and marks SIP signaling (`udp/5060–5061`) as `CS3` while preserving LAN `DSCP EF` RTP markings into CAKE's Voice tin (`/etc/nftables.d/20-voip-dscp.nft`).
+  - **Optional RRC Keepalive**: enable via `uci set network.wwan.rrc_keepalive='1'` to send a tiny 15s probe over `wwan0` so the LTE radio stays `RRC_CONNECTED` instead of sleeping in `RRC_IDLE`.
+- **Diagnostics, LEDs & Stability**: `/usr/bin/lte-status` prints carrier-agnostic JSON modem/SIM/signal/system diagnostics; `/usr/bin/uqmi_led.sh` drives `/sys/class/leds/white:signal1..3`; `16 MiB lzo-rle zram-swap` protects 64 MiB RAM; MT7621 hardware watchdog (`/dev/watchdog`) and `kernel.panic=3` are enabled.
 
-## Modem
-I've gotten the modem to at least respond to uqmi commands by applying the SET_DTR quirk in the qmi_wwan driver. However I have not gotten it to connect, and commands can still just stall. The furthest I've gotten is to get it to search for a tower.
+## Installation (U-Boot TFTP Recovery)
 
-## UART shell login
-* Username: admin
-* Password: 1234
+1. Download the desired `-tftp-recovery.bin` (`standard` or `cli`) from [GitHub Releases](../../releases) and verify `sha256sums`.
+2. Connect an Ethernet cable to LAN port 1–3 and set your computer's static IP to **`192.168.0.225/24`**.
+3. Serve the image renamed as **`tp_recovery.bin`** from a TFTP server (UDP port 69).
+4. Power off the router, press and hold the **Reset** button, power on, and keep holding **Reset** for ~10 seconds until the TFTP transfer starts.
+5. Wait ~2 minutes for reboot, then connect to **`http://192.168.1.1`** (LuCI on `standard`) or `ssh root@192.168.1.1` (empty password on first boot).
 
-## GPL source
-https://static.tp-link.com/resources/gpl/Archer_MR200V4_GPL.tar.gz
+> **U-Boot safety**: MR200 v4 U-Boot executes `tftp 0x80060000 tp_recovery.bin; erase tplink 0x20000 0x7a0000; cp.b 0x80080000 0x20000 0x7a0000; reset` — skipping the first `128 KiB` (`0x20000`) and never overwriting `u-boot` (`0x0..0x1ffff`) or `config`/`romfile`/`radio` (`0x7d0000..0x7fffff`).
 
-## MTD
-```
-Creating 6 MTD partitions on "raspi":
-0x000000000000-0x000000020000 : "boot"
-0x000000020000-0x000000160000 : "kernel"
-0x000000160000-0x0000007d0000 : "rootfs"
-mtd: partition "rootfs" set to be root filesystem
-0x0000007d0000-0x0000007e0000 : "config"
-0x0000007e0000-0x0000007f0000 : "romfile"
-0x0000007f0000-0x000000800000 : "radio"
+## Configuring 4G LTE (Any Carrier)
+
+```sh
+uci set network.wwan='interface'
+uci set network.wwan.proto='qmi'
+uci set network.wwan.device='/dev/cdc-wdm0'
+uci set network.wwan.apn='your.carrier.apn'
+uci set network.wwan.pdptype='ipv4'
+uci set network.wwan.auth='none'
+uci set network.wwan.modes='lte'          # optional: lock to 4G LTE only
+uci set network.wwan.delay='15'
+uci set network.wwan.abort_search='0'
+# Optional VoIP / watchdog tuning:
+uci set network.wwan.rrc_keepalive='1'    # optional: 15s RRC_CONNECTED keepalive
+uci set network.wwan.keepalive_target='1.1.1.1'
+uci set network.wwan.watchdog_targets='1.1.1.1 8.8.8.8'
+
+uci add_list firewall.@zone[1].network='wwan'
+uci commit network && uci commit firewall
+/etc/init.d/network reload
 ```
 
-## GPIO
-|  Name        |  GPIO | Polarity   |
-|--------------|-------|------------|
-| WLAN LED     | 4     | Active low |
-| LAN LED      | 5     | Active low |
-| Reset button | 38    | Active low |
-| Power LED    | 39    | Active low |
-| WAN LED      | 40    | Active low |
-| Signal low   | 41    | Active low |
-| Signal med   | 42    | Active low |
-| Signal high  | 43    | Active low |
-| WLAN button  | 46    | Active low |
+## Diagnostics & SMS CLI
 
-## Available U-Boot commands
-```
-MT7628 # help
-?       - alias for 'help'
-base    - print or set address offset
-bdinfo  - print Board Info structure
-bootm   - boot application image from memory
-bootp	- boot image via network using BootP/TFTP protocol
-coninfo - print console devices and information
-cp      - memory copy
-crc32   - checksum calculation
-erase   - erase SPI FLASH memory
-go      - start application at address 'addr'
-help    - print online help
-loadb   - load binary file over serial line (kermit mode)
-loop    - infinite loop on address range
-md      - memory display
-mdio   - Ralink PHY register R/W command !!
-mm      - memory modify (auto-incrementing)
-mtest   - simple RAM test
-nm      - memory modify (constant address)
-printenv- print environment variables
-rarpboot- boot image via network using RARP/TFTP protocol
-reset   - Perform RESET of the CPU
-rf      - read/write rf register
-saveenv - save environment variables to persistent storage
-setenv  - set environment variables
-sleep   - delay execution for some time
-spi	- spi command
-tftpboot- boot image via network using TFTP protocol
-version - print monitor version
+```sh
+# JSON modem, SIM, signal (RSRP/RSRQ/SINR/RSSI), CellID, PLMN & watchdog status:
+lte-status
+
+# AT command / SMS diagnostics over /dev/ttyUSB0:
+sms_tool -d /dev/ttyUSB0 at "AT+CSQ"
+sms_tool -d /dev/ttyUSB0 recv
+
+# Manual cold-reboot of the internal MDM9607 LTE modem:
+adb reboot && sleep 5 && usbreset 05c6:9025
 ```
 
-## U-Boot env
-```
-MT7628 # printenv
-bootcmd=tftp
-bootdelay=1
-baudrate=115200
-ethaddr="00:0A:EB:13:09:69"
-ipaddr=192.168.0.2
-serverip=192.168.0.225
-stdin=serial
-stdout=serial
-stderr=serial
+## Reverting to TP-Link Stock Firmware
+
+Download the official `Archer MR200(EU)_V4` firmware archive from TP-Link, extract the `.bin`, and strip the 512-byte wrapper into an 8,192,000-byte TFTP recovery image:
+
+```sh
+dd if='LTE_GATEWAY_1.19.0_0.9.1_up_boot(210201)_all_2021-02-01_19.17.11.bin' \
+   of=tp_recovery.bin bs=512 skip=1 count=16000
 ```
 
-# U-Boot board info structure
-```
-MT7628 # bdinfo
-boot_params = 0x83F53FB0
-memstart    = 0x80000000
-memsize     = 0x04000000
-flashstart  = 0x00000000
-flashsize   = 0x00800000
-flashoffset = 0x00000000
-ethaddr     = 00:00:0A:EB:13:09
-ip_addr     = 192.168.0.2
-baudrate    = 115200 bps
-```
+Flash `tp_recovery.bin` using the same U-Boot TFTP recovery procedure (`192.168.0.225`).
+
+## Hardware Reference (from Lochnair/openwrt-mr200v4)
+
+* **SoC**: MediaTek MT7628AN (580 MHz), **RAM**: 64 MiB, **Flash**: 8 MiB W25Q64BV, **Modem**: Qualcomm MDM9207/MDM9607 (`05c6:9025`)
+* **GPIOs** (active-low): `4`=WLAN LED, `5`=LAN LED, `38`=Reset button, `39`=Power LED, `40`=WAN LED, `41..43`=Signal LEDs 1..3, `46`=WLAN button (no GPIO controls modem VBUS).
+* **MTD partitions**: `0x000000-0x020000` (`boot`), `0x020000-0x160000` (`kernel`), `0x160000-0x7d0000` (`rootfs`), `0x7d0000-0x7e0000` (`config`), `0x7e0000-0x7f0000` (`romfile`), `0x7f0000-0x800000` (`radio`).

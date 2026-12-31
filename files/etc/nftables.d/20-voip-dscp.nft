@@ -1,0 +1,7 @@
+# Universal VoIP DiffServ marking on LTE uplink (wwan0)
+# Marks SIP signaling (UDP 5060/5061) as CS3 while preserving LAN PBX/IP-phone DSCP EF RTP markings
+# for CAKE diffserv4 Voice tin prioritization (35-voip-cake-qdisc).
+chain voip_dscp_postrouting {
+	type filter hook postrouting priority mangle; policy accept;
+	oifname "wwan0" udp dport { 5060, 5061 } ip dscp set cs3
+}
