@@ -3,7 +3,7 @@ name: Build OpenWrt 25.12.7 for TP-Link Archer MR200 v4
 on:
   push:
     branches:
-      - master
+      - maste
     paths:
       - 'configs/**'
       - 'files/**'
@@ -101,12 +101,22 @@ jobs:
           ! grep -q '^CONFIG_NF_NAT_SIP=y' target/linux/ramips/mt76x8/config-6.12
           echo "[standard] All .config and kernel assertions PASSED."
 
+      - name: Cache OpenWrt downloads (dl/)
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: openwrt-dl-${{ env.OPENWRT_TAG }}-${{ hashFiles('configs/*.config') }}
+          restore-keys: |
+            openwrt-dl-${{ env.OPENWRT_TAG }}-
+
       - name: "[standard] Download sources & compile OpenWrt 25.12.7"
         working-directory: openwrt
         env:
           FORCE_UNSAFE_CONFIGURE: "1"
         run: |
           make download -j8
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s
+          make target/linux/prepare V=s
           make -j"$(nproc)" || make -j1 V=s
 
       - name: "[standard] Verify sizes, U-Boot TFTP layout, and collect outputs"
@@ -304,7 +314,7 @@ jobs:
               dist/sha256sums \
               dist/standard.manifest \
               dist/cli.manifest \
-              --clobber
+              --clobbe
           else
             gh release create "$RELEASE_TAG" \
               dist/openwrt-25.12.7-mr200v4-standard-tftp-recovery.bin \
